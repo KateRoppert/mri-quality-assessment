@@ -1,0 +1,23 @@
+# MRI Quality Assessment Configuration
+
+# Data paths
+data:
+  brats_path: "data/raw/BraTS2021"
+  output_path: "data/processed"
+  
+# Metric calculation settings
+metrics:
+  snr:
+    threshold_percentile: 10
+  entropy:
+    bins: 256
+    
+# Quality thresholds
+quality:
+  dice_threshold: 0.85
+  confidence_threshold: 0.9
+
+# Model settings
+model:
+  express_mode_timeout: 2.0  # seconds
+  refined_mode_timeout: 5.0  # seconds
