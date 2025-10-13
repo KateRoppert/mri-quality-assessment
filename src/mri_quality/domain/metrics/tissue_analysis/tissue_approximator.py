@@ -20,8 +20,9 @@ class TissueApproximator:
         self,
         n_clusters: int = 3,
         brain_mask_method: str = "otsu_morphology", 
-        downsample_factor: int = 2,
-        min_cluster_size: int = 100,
+        downsample_factor: int = 3,  # Increased from 2 to 3
+        min_cluster_size: int = 50,   # Reduced from 100
+        use_fast_brain_mask: bool = True,  # New parameter
         verbose: bool = False
     ):
         """
@@ -32,26 +33,40 @@ class TissueApproximator:
             brain_mask_method: Method for brain mask estimation
             downsample_factor: Factor for downsampling during clustering (speed optimization)
             min_cluster_size: Minimum size for tissue regions
+            use_fast_brain_mask: Use fast brain mask with minimal morphology
             verbose: Print timing and debug information
         """
         self.n_clusters = n_clusters
         self.brain_mask_method = brain_mask_method
         self.downsample_factor = downsample_factor
         self.min_cluster_size = min_cluster_size
+        self.use_fast_brain_mask = use_fast_brain_mask
         self.verbose = verbose
         
-        # Initialize brain mask estimator
-        self.brain_mask_estimator = BrainMaskEstimator(
-            method=brain_mask_method, 
-            verbose=False
-        )
+        # Initialize brain mask estimator with speed optimizations
+        if use_fast_brain_mask:
+            self.brain_mask_estimator = BrainMaskEstimator(
+                method=brain_mask_method,
+                min_brain_size=500,  # Reduced from 1000
+                fill_holes=False,    # Disabled for speed
+                verbose=False
+            )
+        else:
+            self.brain_mask_estimator = BrainMaskEstimator(
+                method=brain_mask_method, 
+                verbose=False
+            )
         
         if n_clusters not in [3, 4]:
             raise ValueError("Number of clusters must be 3 (CSF/GM/WM) or 4 (CSF/GM/WM/Lesion)")
+        
+        # Cache for brain mask to avoid recomputation
+        self._cached_brain_mask = None
+        self._cached_image_id = None
     
     def approximate_tissues(self, image: np.ndarray) -> Dict[str, np.ndarray]:
         """
-        Approximate tissue types in brain MRI.
+        Approximate tissue types in brain MRI with performance optimizations.
         
         Args:
             image: 3D numpy array of MRI image
@@ -64,66 +79,94 @@ class TissueApproximator:
         if len(image.shape) != 3:
             raise ValueError("Input must be 3D image")
         
-        # Step 1: Estimate brain mask
+        # Step 1: Get brain mask (with caching optimization)
         if self.verbose:
-            print("Step 1: Estimating brain mask...")
+            print("Step 1: Getting brain mask...")
         
-        brain_mask = self.brain_mask_estimator.estimate_mask(image)
+        mask_start = time.time()
+        brain_mask = self._get_brain_mask_cached(image)
+        mask_time = time.time() - mask_start
+        
         brain_voxels = np.sum(brain_mask)
         
         if brain_voxels < self.min_cluster_size * self.n_clusters:
             raise ValueError(f"Brain region too small for tissue approximation: {brain_voxels} voxels")
         
-        # Step 2: Extract brain intensities
-        brain_intensities = image[brain_mask > 0]
+        if self.verbose:
+            print(f"Brain mask obtained in {mask_time:.3f}s")
+        
+        # Step 2: Downsample everything for clustering (major optimization)
+        if self.verbose:
+            print("Step 2: Downsampling for clustering...")
+            
+        downsample_start = time.time()
+        downsampled_image, downsampled_mask = self._downsample_brain_region(image, brain_mask)
+        clustering_intensities = downsampled_image[downsampled_mask > 0]
+        downsample_time = time.time() - downsample_start
         
         if self.verbose:
-            print(f"Step 2: Extracted {len(brain_intensities)} brain voxels")
-            print(f"Intensity range: {np.min(brain_intensities):.1f} - {np.max(brain_intensities):.1f}")
+            print(f"Downsampling completed in {downsample_time:.3f}s")
+            print(f"Using {len(clustering_intensities)} voxels for clustering (vs {brain_voxels} original)")
         
-        # Step 3: Downsample for clustering (performance optimization)
-        if self.downsample_factor > 1:
-            downsampled_image, downsampled_mask = self._downsample_brain_region(image, brain_mask)
-            clustering_intensities = downsampled_image[downsampled_mask > 0]
-        else:
-            clustering_intensities = brain_intensities
-            downsampled_image = image
-            downsampled_mask = brain_mask
-        
+        # Step 3: Fast K-means clustering  
         if self.verbose:
-            print(f"Step 3: Using {len(clustering_intensities)} voxels for clustering")
+            print("Step 3: Fast K-means clustering...")
         
-        # Step 4: K-means clustering
-        if self.verbose:
-            print("Step 4: Performing K-means clustering...")
+        cluster_start = time.time()
+        cluster_labels, cluster_centers = self._perform_fast_clustering(clustering_intensities)
+        cluster_time = time.time() - cluster_start
         
-        cluster_labels, cluster_centers = self._perform_clustering(clustering_intensities)
-        
-        # Step 5: Assign tissue types based on cluster centers
+        # Step 4: Assign tissue types
         tissue_assignments = self._assign_tissue_types(cluster_centers)
         
         if self.verbose:
-            print("Step 5: Tissue assignments:", tissue_assignments)
-            for tissue, cluster_id in tissue_assignments.items():
-                center = cluster_centers[cluster_id]
-                count = np.sum(cluster_labels == cluster_id)
-                print(f"  {tissue}: cluster {cluster_id}, center={center:.1f}, voxels={count}")
+            print(f"Clustering completed in {cluster_time:.3f}s")
+            print("Tissue assignments:", tissue_assignments)
         
-        # Step 6: Create full-resolution tissue masks
-        tissue_masks = self._create_tissue_masks(
+        # Step 5: Create full-resolution tissue masks (optimized)
+        masks_start = time.time()
+        tissue_masks = self._create_tissue_masks_fast(
             image, brain_mask, downsampled_image, downsampled_mask,
             cluster_labels, cluster_centers, tissue_assignments
         )
+        masks_time = time.time() - masks_start
         
         if self.verbose:
             elapsed = time.time() - start_time
             print(f"Tissue approximation completed in {elapsed:.3f}s")
+            print(f"  Brain mask: {mask_time:.3f}s")
+            print(f"  Downsampling: {downsample_time:.3f}s") 
+            print(f"  Clustering: {cluster_time:.3f}s")
+            print(f"  Mask creation: {masks_time:.3f}s")
+            
             for tissue, mask in tissue_masks.items():
                 voxel_count = np.sum(mask)
                 percentage = voxel_count / brain_voxels * 100
                 print(f"  {tissue}: {voxel_count} voxels ({percentage:.1f}%)")
         
         return tissue_masks
+    
+    def _get_brain_mask_cached(self, image: np.ndarray) -> np.ndarray:
+        """Get brain mask with caching to avoid recomputation."""
+        
+        # Create simple image ID for caching
+        image_id = hash((image.shape, float(np.mean(image)), float(np.std(image))))
+        
+        # Check cache
+        if (self._cached_image_id == image_id and 
+            self._cached_brain_mask is not None):
+            if self.verbose:
+                print("Using cached brain mask")
+            return self._cached_brain_mask
+        
+        # Compute new brain mask
+        brain_mask = self.brain_mask_estimator.estimate_mask(image)
+        
+        # Cache result
+        self._cached_image_id = image_id
+        self._cached_brain_mask = brain_mask
+        
+        return brain_mask
     
     def _downsample_brain_region(
         self, 
@@ -143,8 +186,8 @@ class TissueApproximator:
         
         return downsampled_image, downsampled_mask
     
-    def _perform_clustering(self, intensities: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Perform K-means clustering on brain intensities."""
+    def _perform_fast_clustering(self, intensities: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Perform optimized K-means clustering on brain intensities."""
         
         # Reshape for sklearn
         X = intensities.reshape(-1, 1)
@@ -152,12 +195,13 @@ class TissueApproximator:
         # Initialize K-means with intensity-based initial centers
         init_centers = self._initialize_cluster_centers(intensities)
         
-        # Perform clustering
+        # Perform clustering with optimized parameters
         kmeans = KMeans(
             n_clusters=self.n_clusters,
             init=init_centers.reshape(-1, 1),
-            n_init=1,  # Use our initialization
-            max_iter=100,
+            n_init=1,      # Use our initialization (no random retries)
+            max_iter=50,   # Reduced from 100 for speed
+            tol=1e-3,      # Increased tolerance for faster convergence
             random_state=42
         )
         
@@ -165,6 +209,68 @@ class TissueApproximator:
         cluster_centers = kmeans.cluster_centers_.flatten()
         
         return cluster_labels, cluster_centers
+    
+    def _create_tissue_masks_fast(
+        self,
+        full_image: np.ndarray,
+        full_brain_mask: np.ndarray,
+        clustered_image: np.ndarray,
+        clustered_mask: np.ndarray,
+        cluster_labels: np.ndarray,
+        cluster_centers: np.ndarray,
+        tissue_assignments: Dict[str, int]
+    ) -> Dict[str, np.ndarray]:
+        """Create full-resolution tissue masks with performance optimizations."""
+        
+        tissue_masks = {}
+        
+        # Get all brain voxel positions once (optimization)
+        brain_positions = np.where(full_brain_mask > 0)
+        brain_intensities = full_image[brain_positions]
+        
+        # Vectorized nearest cluster assignment
+        distances = np.abs(brain_intensities[:, np.newaxis] - cluster_centers[np.newaxis, :])
+        nearest_clusters = np.argmin(distances, axis=1)
+        
+        # Create masks for each tissue type
+        for tissue_name, cluster_id in tissue_assignments.items():
+            tissue_mask = np.zeros_like(full_image, dtype=bool)
+            
+            # Find voxels belonging to this tissue
+            tissue_voxel_indices = nearest_clusters == cluster_id
+            
+            # Set mask values (vectorized operation)
+            tissue_positions = (
+                brain_positions[0][tissue_voxel_indices],
+                brain_positions[1][tissue_voxel_indices],
+                brain_positions[2][tissue_voxel_indices]
+            )
+            
+            tissue_mask[tissue_positions] = True
+            
+            # Light post-processing only if enabled
+            if not self.use_fast_brain_mask:  # Skip post-processing for speed
+                tissue_mask = self._postprocess_tissue_masks_light(tissue_mask)
+            
+            tissue_masks[tissue_name] = tissue_mask
+        
+        return tissue_masks
+    
+    def _postprocess_tissue_masks_light(self, mask: np.ndarray) -> np.ndarray:
+        """Lightweight post-processing for tissue masks."""
+        
+        # Only remove very small isolated regions (minimal processing)
+        from skimage import morphology
+        
+        if np.sum(mask) > self.min_cluster_size:
+            processed_mask = morphology.remove_small_objects(
+                mask,
+                min_size=self.min_cluster_size // 20,  # Very permissive
+                connectivity=1  # Reduced connectivity for speed
+            )
+            return processed_mask
+        
+        return mask
     
     def _initialize_cluster_centers(self, intensities: np.ndarray) -> np.ndarray:
         """Initialize cluster centers based on intensity percentiles."""
