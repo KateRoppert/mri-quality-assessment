@@ -10,7 +10,7 @@ from .brain_mask_estimator import BrainMaskEstimator
 
 class TissueApproximator:
     """
-    Fast tissue approximation using K-means clustering.
+    Fast tissue approximation using K-means clustering with modality-specific parameters.
     
     Separates brain tissue into CSF, Gray Matter, and White Matter regions
     for improved quality metric calculation.
@@ -23,10 +23,11 @@ class TissueApproximator:
         downsample_factor: int = 3,  # Increased from 2 to 3
         min_cluster_size: int = 50,   # Reduced from 100
         use_fast_brain_mask: bool = True,  # New parameter
+        modality: str = "unknown",  # New parameter for modality-specific clustering
         verbose: bool = False
     ):
         """
-        Initialize tissue approximator.
+        Initialize tissue approximator with modality-specific parameters.
         
         Args:
             n_clusters: Number of tissue types (3: CSF/GM/WM, 4: CSF/GM/WM/Lesion)
@@ -34,6 +35,7 @@ class TissueApproximator:
             downsample_factor: Factor for downsampling during clustering (speed optimization)
             min_cluster_size: Minimum size for tissue regions
             use_fast_brain_mask: Use fast brain mask with minimal morphology
+            modality: MRI modality for clustering optimization ("t1", "t1ce", "t2", "flair")
             verbose: Print timing and debug information
         """
         self.n_clusters = n_clusters
@@ -41,6 +43,7 @@ class TissueApproximator:
         self.downsample_factor = downsample_factor
         self.min_cluster_size = min_cluster_size
         self.use_fast_brain_mask = use_fast_brain_mask
+        self.modality = modality.lower()
         self.verbose = verbose
         
         # Initialize brain mask estimator with speed optimizations
@@ -63,6 +66,129 @@ class TissueApproximator:
         # Cache for brain mask to avoid recomputation
         self._cached_brain_mask = None
         self._cached_image_id = None
+        
+        # Setup modality-specific clustering configurations
+        self._setup_modality_configs()
+        
+    def _setup_modality_configs(self):
+        """Setup modality-specific clustering configurations based on MRI contrast physics."""
+        
+        self.modality_configs = {
+            "t1": {
+                "percentiles": [25, 55, 80],  # CSF dark, GM medium, WM bright
+                "tissue_order": ["csf", "gm", "wm"],  # Low to high intensity
+                "preprocessing": "standard",
+                "description": "T1: WM bright, GM medium, CSF dark"
+            },
+            "t1ce": {
+                "percentiles": [20, 50, 75],  # Account for contrast enhancement
+                "tissue_order": ["csf", "gm", "wm"],  # Enhancement creates high intensity outliers
+                "preprocessing": "robust",  # More robust to outliers
+                "description": "T1CE: Enhanced lesions bright, WM bright, GM medium, CSF dark"
+            },
+            "t2": {
+                "percentiles": [40, 65, 85],  # CSF very bright, need higher thresholds
+                "tissue_order": ["wm", "gm", "csf"],  # REVERSED: WM dark, GM medium, CSF bright
+                "preprocessing": "standard",
+                "description": "T2: CSF very bright, GM bright, WM dark"
+            },
+            "flair": {
+                "percentiles": [25, 60, 80],  # CSF suppressed, WM-GM contrast preserved
+                "tissue_order": ["csf", "gm", "wm"],  # CSF suppressed, WM bright
+                "preprocessing": "standard",
+                "description": "FLAIR: CSF suppressed, WM bright, GM medium"
+            },
+            "unknown": {
+                "percentiles": [20, 50, 80],  # Generic fallback
+                "tissue_order": ["csf", "gm", "wm"],
+                "preprocessing": "standard",
+                "description": "Unknown modality: Generic clustering"
+            }
+        }
+        
+        # Get current modality config
+        self.current_config = self.modality_configs.get(self.modality, self.modality_configs["unknown"])
+        
+        if self.verbose:
+            print(f"Using modality config for '{self.modality}': {self.current_config['description']}")
+    
+    def _initialize_cluster_centers(self, intensities: np.ndarray) -> np.ndarray:
+        """Initialize cluster centers based on modality-specific percentiles."""
+        
+        config = self.current_config
+        percentiles = config["percentiles"]
+        
+        if self.n_clusters == 3:
+            centers = np.percentile(intensities, percentiles)
+        elif self.n_clusters == 4:
+            # For 4 clusters, add high intensity cluster (e.g., enhancement, lesions)
+            enhanced_percentiles = percentiles + [95]
+            centers = np.percentile(intensities, enhanced_percentiles)
+        else:
+            # Generic approach
+            centers = np.percentile(intensities, np.linspace(10, 90, self.n_clusters))
+        
+        if self.verbose:
+            print(f"Initialized {self.n_clusters} cluster centers at intensities: {centers}")
+        
+        return centers
+    
+    def _assign_tissue_types(self, cluster_centers: np.ndarray) -> Dict[str, int]:
+        """Assign tissue types to clusters based on modality-specific intensity relationships."""
+        
+        config = self.current_config
+        tissue_order = config["tissue_order"]
+        
+        # Sort clusters by intensity (low to high)
+        sorted_indices = np.argsort(cluster_centers)
+        
+        assignments = {}
+        
+        if self.n_clusters == 3:
+            # Map sorted clusters to tissue types based on modality-specific order
+            for i, tissue in enumerate(tissue_order):
+                assignments[tissue] = sorted_indices[i]
+                
+        elif self.n_clusters == 4:
+            # Extended assignment with potential lesion/enhancement
+            for i, tissue in enumerate(tissue_order):
+                assignments[tissue] = sorted_indices[i]
+            # Highest intensity cluster is lesion/enhancement
+            assignments['lesion'] = sorted_indices[3]
+        
+        if self.verbose:
+            print(f"Tissue assignments for {self.modality}:")
+            for tissue, cluster_id in assignments.items():
+                intensity = cluster_centers[cluster_id]
+                print(f"  {tissue}: cluster {cluster_id} (intensity {intensity:.1f})")
+        
+        return assignments
+    
+    def _preprocess_intensities(self, intensities: np.ndarray) -> np.ndarray:
+        """Apply modality-specific preprocessing to intensities."""
+        
+        config = self.current_config
+        preprocessing = config["preprocessing"]
+        
+        if preprocessing == "robust":
+            # Remove extreme outliers (useful for T1CE with enhancement)
+            lower_bound = np.percentile(intensities, 1)
+            upper_bound = np.percentile(intensities, 99)
+            intensities = np.clip(intensities, lower_bound, upper_bound)
+            
+            if self.verbose:
+                print(f"Applied robust preprocessing: clipped to [{lower_bound:.1f}, {upper_bound:.1f}]")
+        
+        elif preprocessing == "normalize":
+            # Normalize to 0-1 range (could be useful for some modalities)
+            min_val = np.min(intensities)
+            max_val = np.max(intensities)
+            if max_val > min_val:
+                intensities = (intensities - min_val) / (max_val - min_val) * 1000
+        
+        # "standard" preprocessing does nothing special
+        
+        return intensities
     
     def approximate_tissues(self, image: np.ndarray) -> Dict[str, np.ndarray]:
         """
@@ -187,13 +313,16 @@ class TissueApproximator:
         return downsampled_image, downsampled_mask
     
     def _perform_fast_clustering(self, intensities: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Perform optimized K-means clustering on brain intensities."""
+        """Perform optimized K-means clustering with modality-specific preprocessing."""
+        
+        # Apply modality-specific preprocessing
+        preprocessed_intensities = self._preprocess_intensities(intensities)
         
         # Reshape for sklearn
-        X = intensities.reshape(-1, 1)
+        X = preprocessed_intensities.reshape(-1, 1)
         
-        # Initialize K-means with intensity-based initial centers
-        init_centers = self._initialize_cluster_centers(intensities)
+        # Initialize K-means with modality-specific cluster centers
+        init_centers = self._initialize_cluster_centers(preprocessed_intensities)
         
         # Perform clustering with optimized parameters
         kmeans = KMeans(
@@ -435,18 +564,24 @@ class TissueApproximator:
 def quick_tissue_approximation(
     image: np.ndarray, 
     n_clusters: int = 3,
+    modality: str = "unknown",
     verbose: bool = False
 ) -> Dict[str, np.ndarray]:
     """
-    Convenience function for quick tissue approximation.
+    Convenience function for quick tissue approximation with modality awareness.
     
     Args:
         image: 3D MRI image
         n_clusters: Number of tissue types (3 or 4)
+        modality: MRI modality for optimal clustering ("t1", "t1ce", "t2", "flair")
         verbose: Print timing information
         
     Returns:
         Dictionary with tissue masks
     """
-    approximator = TissueApproximator(n_clusters=n_clusters, verbose=verbose)
+    approximator = TissueApproximator(
+        n_clusters=n_clusters, 
+        modality=modality,
+        verbose=verbose
+    )
     return approximator.approximate_tissues(image)
