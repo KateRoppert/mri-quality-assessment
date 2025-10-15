@@ -99,7 +99,7 @@ class AssessmentConfig:
             # Basic SNR - fast signal quality
             MetricConfig(
                 name="snr_basic",
-                calculator_class="SNRCalculator",
+                calculator_class="OptimizedSNRCalculator",
                 category=MetricCategory.SIGNAL_QUALITY,
                 mode=AssessmentMode.EXPRESS,
                 parameters={},
@@ -177,41 +177,61 @@ class AssessmentConfig:
         
         # Add refined-only metrics
         refined_metrics = [
-            # Enhanced SNR with brain mask
+            # Enhanced SNR - Fast version (enabled by default for production)
             MetricConfig(
-                name="snr_enhanced",
-                calculator_class="EnhancedSNRCalculator",
+                name="snr_enhanced_fast",
+                calculator_class="FastBrainSNRCalculator",
                 category=MetricCategory.SIGNAL_QUALITY,
                 mode=AssessmentMode.REFINED,
                 parameters={
-                    'use_brain_mask': True,
+                    'verbose': False,
                 },
-                weight=1.8  # More accurate than basic SNR
+                weight=1.5,
+                enabled=True  # Fast version enabled by default
             ),
             
-            # SSIM - structural similarity
+            # Enhanced SNR - Detailed version (disabled, for research)
             MetricConfig(
-                name="ssim_express",
-                calculator_class="SSIMCalculator",
+                name="snr_enhanced_detailed",
+                calculator_class="BrainMaskSNRCalculator",
+                category=MetricCategory.SIGNAL_QUALITY,
+                mode=AssessmentMode.REFINED,
+                parameters={
+                    'noise_region_method': 'background_expansion',
+                    'signal_region_method': 'brain_core',
+                    'verbose': False,
+                },
+                weight=1.8,
+                enabled=False  # More accurate but slower - enable for detailed analysis
+            ),
+            
+            # SSIM - structural similarity (fast version for performance)
+            MetricConfig(
+                name="ssim_cross_slice",
+                calculator_class="FastSSIMCalculator",
                 category=MetricCategory.ADVANCED,
                 mode=AssessmentMode.REFINED,
                 parameters={
-                    'mode': 'express',
+                    'sample_slices': 10,
+                    'verbose': False,
                 },
                 weight=1.5
             ),
             
-            # SSIM refined (with reference)
+            # Optional: Full SSIM with local variance method (slower, more detailed)
+            # Disabled by default - enable for research/detailed analysis
             MetricConfig(
-                name="ssim_refined",
-                calculator_class="SSIMCalculator",
+                name="ssim_local_variance",
+                calculator_class="SSIMCalculator",  # Full version, not Fast
                 category=MetricCategory.ADVANCED,
                 mode=AssessmentMode.REFINED,
                 parameters={
-                    'mode': 'refined',
+                    'method': 'local_variance',
+                    'use_brain_mask': True,
+                    'verbose': False,
                 },
-                weight=1.6,
-                enabled=False  # Disabled by default (needs reference image)
+                weight=1.4,
+                enabled=False  # Disabled - can be enabled for detailed analysis
             ),
             
             # Tissue approximation (optional, slow on some data)

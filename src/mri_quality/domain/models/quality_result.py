@@ -87,8 +87,10 @@ class QualityAssessmentResult:
             Dictionary of refined metrics
         """
         refined_metric_names = [
-            'snr_enhanced', 'ssim_express', 'ssim_refined',
-            'tissue_csf_mean', 'tissue_gm_mean', 'tissue_wm_mean'
+            'snr_enhanced', 'snr_enhanced_fast', 'snr_enhanced_detailed',
+            'ssim_cross_slice', 'ssim_local_variance', 'ssim_combined',
+            'tissue_csf_mean', 'tissue_gm_mean', 'tissue_wm_mean',
+            'tissue_analysis'
         ]
         return {k: v for k, v in self.metrics.items() if k in refined_metric_names}
     

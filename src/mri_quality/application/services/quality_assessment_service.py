@@ -24,15 +24,15 @@ from mri_quality.domain.models.quality_result import (
 )
 
 # Import all metric calculators
-from mri_quality.domain.metrics.snr_calculator import SNRCalculator
+from mri_quality.domain.metrics.snr_calculator import OptimizedSNRCalculator
 from mri_quality.domain.metrics.noise_level_calculator import NoiseLevelCalculator
 from mri_quality.domain.metrics.entropy_calculator import EntropyCalculator
 from mri_quality.domain.metrics.contrast_index_calculator import ContrastIndexCalculator
 from mri_quality.domain.metrics.gradient_sharpness_calculator import GradientSharpnessCalculator
 from mri_quality.domain.metrics.intensity_uniformity_calculator import IntensityUniformityCalculator
 from mri_quality.domain.metrics.inter_slice_correlation_calculator import InterSliceCorrelationCalculator
-from mri_quality.domain.metrics.enhanced_snr_calculator import EnhancedSNRCalculator
-from mri_quality.domain.metrics.ssim_calculator import SSIMCalculator
+from mri_quality.domain.metrics.enhanced_snr_calculator import BrainMaskSNRCalculator, FastBrainSNRCalculator
+from mri_quality.domain.metrics.ssim_calculator import SSIMCalculator, FastSSIMCalculator
 from mri_quality.domain.metrics.tissue_analysis.tissue_approximator import TissueApproximator
 
 
@@ -96,15 +96,18 @@ class QualityAssessmentService:
         
         # Mapping from calculator class names to actual classes
         calculator_classes = {
-            'SNRCalculator': SNRCalculator,
+            'SNRCalculator': OptimizedSNRCalculator,
+            'OptimizedSNRCalculator': OptimizedSNRCalculator,
             'NoiseLevelCalculator': NoiseLevelCalculator,
             'EntropyCalculator': EntropyCalculator,
             'ContrastIndexCalculator': ContrastIndexCalculator,
             'GradientSharpnessCalculator': GradientSharpnessCalculator,
             'IntensityUniformityCalculator': IntensityUniformityCalculator,
             'InterSliceCorrelationCalculator': InterSliceCorrelationCalculator,
-            'EnhancedSNRCalculator': EnhancedSNRCalculator,
+            'BrainMaskSNRCalculator': BrainMaskSNRCalculator,
+            'FastBrainSNRCalculator': FastBrainSNRCalculator,
             'SSIMCalculator': SSIMCalculator,
+            'FastSSIMCalculator': FastSSIMCalculator,
             'TissueApproximator': TissueApproximator,
         }
         
@@ -128,6 +131,9 @@ class QualityAssessmentService:
                 logger.debug(f"Initialized calculator: {metric_config.name}")
             except Exception as e:
                 logger.error(f"Failed to initialize {calc_class_name}: {e}")
+                if logger.level <= logging.DEBUG:
+                    import traceback
+                    traceback.print_exc()
     
     def assess(
         self,
@@ -158,6 +164,11 @@ class QualityAssessmentService:
         # Load image if needed
         image_array = self._load_image(image)
         
+        # Pre-compute brain mask for refined mode (optimization)
+        brain_mask = None
+        if self.config.mode == AssessmentMode.REFINED:
+            brain_mask = self._compute_brain_mask_once(image_array)
+        
         # Collect metrics
         metrics = {}
         warnings = []
@@ -172,12 +183,13 @@ class QualityAssessmentService:
             try:
                 metric_start = time.time()
                 
-                # Call calculator
+                # Call calculator with brain mask if available
                 metric_value = self._compute_metric(
                     calculator,
                     metric_config,
                     image_array,
-                    modality
+                    modality,
+                    brain_mask
                 )
                 
                 metric_time = time.time() - metric_start
@@ -250,12 +262,41 @@ class QualityAssessmentService:
         else:
             raise TypeError(f"Unsupported image type: {type(image)}")
     
+    def _compute_brain_mask_once(self, image: np.ndarray) -> np.ndarray:
+        """Compute brain mask once for refined mode to avoid redundant computation.
+        
+        Args:
+            image: Image array
+            
+        Returns:
+            Brain mask array
+        """
+        try:
+            from mri_quality.domain.metrics.tissue_analysis import BrainMaskEstimator
+            
+            estimator = BrainMaskEstimator(
+                method="otsu_morphology",
+                min_brain_size=500,
+                fill_holes=False,
+                verbose=False
+            )
+            
+            brain_mask = estimator.estimate_mask(image)
+            logger.debug(f"Pre-computed brain mask with {np.sum(brain_mask > 0)} voxels")
+            
+            return brain_mask
+            
+        except Exception as e:
+            logger.warning(f"Failed to pre-compute brain mask: {e}")
+            return None
+    
     def _compute_metric(
         self,
         calculator,
         metric_config: MetricConfig,
         image: np.ndarray,
         modality: str,
+        brain_mask: Optional[np.ndarray] = None,
     ) -> Optional[float]:
         """Compute a single metric.
         
@@ -271,9 +312,23 @@ class QualityAssessmentService:
         # Handle different calculator interfaces
         calc_class_name = metric_config.calculator_class
         
+        # Determine which calculators support brain_mask parameter
+        calculators_with_brain_mask = {
+            'BrainMaskSNRCalculator',
+            'FastBrainSNRCalculator',
+            'SSIMCalculator',
+            'FastSSIMCalculator',
+            'TissueApproximator',
+        }
+        
+        # Pass brain_mask only to calculators that support it
+        kwargs = {}
+        if brain_mask is not None and calc_class_name in calculators_with_brain_mask:
+            kwargs['brain_mask'] = brain_mask
+        
         # Most calculators have a simple calculate() method
         if hasattr(calculator, 'calculate'):
-            result = calculator.calculate(image)
+            result = calculator.calculate(image, **kwargs)
             
             # Handle different return types
             if isinstance(result, dict):
@@ -299,7 +354,7 @@ class QualityAssessmentService:
         
         # TissueApproximator has different interface
         elif calc_class_name == 'TissueApproximator':
-            result = calculator.approximate(image, modality=modality)
+            result = calculator.approximate(image, modality=modality, **kwargs)
             
             if result is not None and 'tissue_means' in result:
                 # For now, return average tissue separation as metric
