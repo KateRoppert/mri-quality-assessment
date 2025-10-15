@@ -145,15 +145,6 @@ class SegmentationClient:
         """
         url = f"{self.server_url}/v1/inference_async"
         
-        # Prepare files for upload
-        # Server expects specific naming patterns
-        files = {
-            f'{patient_id}_T1w.nii.gz': ('file', open(t1_path, 'rb'), 'application/gzip'),
-            f'{patient_id}_ce-GAD_T1w.nii.gz': ('file', open(t1c_path, 'rb'), 'application/gzip'),
-            f'{patient_id}_T2w.nii.gz': ('file', open(t2_path, 'rb'), 'application/gzip'),
-            f'{patient_id}_FLAIR.nii.gz': ('file', open(flair_path, 'rb'), 'application/gzip'),
-        }
-        
         # Request parameters
         params = {
             'net': model,
@@ -162,31 +153,40 @@ class SegmentationClient:
         
         for attempt in range(self.max_retries):
             try:
-                response = requests.post(
-                    url,
-                    files=files,
-                    params=params,
-                    timeout=30  # Short timeout for submission
-                )
-                
-                response.raise_for_status()
-                data = response.json()
-                
-                if 'task_id' not in data:
-                    raise RuntimeError(f"Server response missing task_id: {data}")
-                
-                return data['task_id']
+                # Open files using context manager - they'll stay open during request
+                with open(t1_path, 'rb') as f_t1, \
+                     open(t1c_path, 'rb') as f_t1c, \
+                     open(t2_path, 'rb') as f_t2, \
+                     open(flair_path, 'rb') as f_flair:
+                    
+                    # Prepare files for upload with proper naming for server
+                    files = {
+                        f'{patient_id}_T1w.nii.gz': f_t1,
+                        f'{patient_id}_ce-GAD_T1w.nii.gz': f_t1c,
+                        f'{patient_id}_T2w.nii.gz': f_t2,
+                        f'{patient_id}_FLAIR.nii.gz': f_flair,
+                    }
+                    
+                    response = requests.post(
+                        url,
+                        files=files,
+                        params=params,
+                        timeout=30  # Short timeout for submission
+                    )
+                    
+                    response.raise_for_status()
+                    data = response.json()
+                    
+                    if 'task_id' not in data:
+                        raise RuntimeError(f"Server response missing task_id: {data}")
+                    
+                    return data['task_id']
                 
             except requests.exceptions.RequestException as e:
                 logger.warning(f"Attempt {attempt + 1}/{self.max_retries} failed: {e}")
                 if attempt == self.max_retries - 1:
                     raise RuntimeError(f"Failed to submit task after {self.max_retries} attempts: {e}")
                 time.sleep(2 ** attempt)  # Exponential backoff
-            
-            finally:
-                # Close file handles
-                for file_tuple in files.values():
-                    file_tuple[1].close()
     
     def _poll_until_complete(self, task_id: str) -> SegmentationResult:
         """Poll task status until completion or timeout.
