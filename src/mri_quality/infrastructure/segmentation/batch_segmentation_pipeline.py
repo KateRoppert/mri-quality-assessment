@@ -177,7 +177,8 @@ class BatchSegmentationPipeline:
         patients: Optional[List[PatientData]] = None,
         max_patients: Optional[int] = None,
         skip_existing: bool = True,
-        delay_between_jobs: float = 1.0,
+        delay_between_jobs: float = 0.5,  # Уменьшил с 1.0
+        start_from: int = 0,  # NEW: возможность продолжить с определённого пациента
     ) -> List[SegmentationJob]:
         """Run batch segmentation pipeline.
         
@@ -199,6 +200,11 @@ class BatchSegmentationPipeline:
             patients = patients[:max_patients]
             logger.info(f"Limiting to {max_patients} patients")
         
+        # Skip to start position if specified
+        if start_from > 0:
+            logger.info(f"Starting from patient #{start_from}")
+            patients = patients[start_from:]
+        
         # Check server health
         if not self.client.check_server_health():
             raise RuntimeError("Segmentation server is not accessible")
@@ -208,8 +214,12 @@ class BatchSegmentationPipeline:
         
         start_time = datetime.now()
         
+        # Progress tracking
+        total_to_process = len(patients)
+        
         for i, patient in enumerate(patients, 1):
-            logger.info(f"\nProcessing patient {i}/{len(patients)}: {patient.patient_id}")
+            logger.info(f"\n[{i}/{total_to_process}] Processing: {patient.patient_id}")
+            logger.info(f"  Progress: {(i-1)/total_to_process*100:.1f}% complete")
             
             # Check if already processed
             expected_output = self.output_dir / f"{patient.patient_id}_segmentation.nii.gz"
@@ -251,7 +261,17 @@ class BatchSegmentationPipeline:
                 job.duration = (job.end_time - job.start_time).total_seconds()
                 
                 logger.info(f"  ✓ Completed in {job.duration:.1f}s")
-                logger.info(f"  Result saved to: {result_path}")
+                logger.info(f"  Result: {result_path}")
+                
+                # Calculate ETA
+                if i > 1:  # Need at least 2 completed to estimate
+                    completed_jobs = [j for j in self.jobs if j.status == 'completed' and j.duration]
+                    if completed_jobs:
+                        avg_time = sum(j.duration for j in completed_jobs) / len(completed_jobs)
+                        remaining = total_to_process - i
+                        eta_seconds = remaining * avg_time
+                        eta_minutes = eta_seconds / 60
+                        logger.info(f"  ETA: ~{eta_minutes:.1f} minutes remaining ({remaining} patients left)")
                 
             except Exception as e:
                 # Update job record with error

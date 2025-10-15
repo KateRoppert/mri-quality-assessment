@@ -80,15 +80,22 @@ def main():
     parser.add_argument(
         "--timeout",
         type=int,
-        default=600,
-        help="Timeout per patient in seconds (default: 600)"
+        default=900,  # Увеличил с 600 до 900 (15 минут)
+        help="Timeout per patient in seconds (default: 900)"
     )
     
     parser.add_argument(
         "--delay",
         type=float,
-        default=1.0,
-        help="Delay between jobs in seconds (default: 1.0)"
+        default=0.5,  # Уменьшил с 1.0
+        help="Delay between jobs in seconds (default: 0.5)"
+    )
+    
+    parser.add_argument(
+        "--start-from",
+        type=int,
+        default=0,
+        help="Start from patient number N (useful for resuming, default: 0)"
     )
     
     args = parser.parse_args()
@@ -162,6 +169,7 @@ def main():
             max_patients=args.max_patients,
             skip_existing=args.skip_existing,
             delay_between_jobs=args.delay,
+            start_from=args.start_from,
         )
         
         # Final statistics
