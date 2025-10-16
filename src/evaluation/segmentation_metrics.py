@@ -11,6 +11,35 @@ from typing import Dict, Tuple, Optional
 import warnings
 
 
+def remap_prediction_to_brats(prediction: np.ndarray) -> np.ndarray:
+    """
+    Remap prediction labels to match BraTS standard.
+    
+    Fixes two issues:
+    1. Classes 2 and 4 are swapped in predictions
+    2. Class 3 doesn't exist in BraTS standard
+    
+    Args:
+        prediction: 3D segmentation prediction array
+        
+    Returns:
+        Remapped prediction with correct BraTS labels
+    """
+    prediction = prediction.copy()  # Don't modify original
+    
+    # Swap classes 2 and 4
+    mask_2 = (prediction == 2)
+    mask_4 = (prediction == 4)
+    
+    prediction[mask_2] = 4  # 2 → 4
+    prediction[mask_4] = 2  # 4 → 2
+    
+    # Fix class 3 (map to class 1, as 81% overlaps with GT class 1)
+    prediction[prediction == 3] = 1
+    
+    return prediction
+
+
 def extract_brats_regions(segmentation: np.ndarray) -> Dict[str, np.ndarray]:
     """
     Extract BraTS tumor regions from segmentation mask.

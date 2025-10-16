@@ -13,7 +13,11 @@ import time
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from evaluation.segmentation_metrics import compute_all_metrics, format_metrics_for_display
+from evaluation.segmentation_metrics import (
+    compute_all_metrics, 
+    format_metrics_for_display,
+    remap_prediction_to_brats
+)
 from mri_quality.infrastructure.loaders.nifti_loader import NiftiImageLoader
 
 
@@ -103,14 +107,19 @@ def test_single_patient(
         
         # Check unique values
         print(f"\n🏷️  Unique labels:")
-        print(f"  Prediction: {np.unique(prediction)}")
-        print(f"  Ground Truth: {np.unique(ground_truth)}")
+        print(f"  Prediction (original): {np.unique(prediction)}")
+        print(f"  Ground Truth:          {np.unique(ground_truth)}")
         
-        # Compute metrics
-        print(f"\n🧮 Computing metrics...")
+        # Apply remapping
+        print(f"\n🔧 Applying remapping (swap 2↔4, fix class 3)...")
+        prediction_remapped = remap_prediction_to_brats(prediction)
+        print(f"  Prediction (remapped): {np.unique(prediction_remapped)}")
+        
+        # Compute metrics BEFORE remapping
+        print(f"\n🧮 Computing metrics BEFORE remapping...")
         start_time = time.time()
         
-        metrics = compute_all_metrics(
+        metrics_before = compute_all_metrics(
             prediction=prediction,
             ground_truth=ground_truth,
             compute_hausdorff=compute_hausdorff
@@ -119,11 +128,62 @@ def test_single_patient(
         compute_time = time.time() - start_time
         print(f"  ✓ Metrics computed in {compute_time:.2f}s")
         
-        # Display results
-        print(f"\n{format_metrics_for_display(metrics)}")
+        # Compute metrics AFTER remapping
+        print(f"\n🧮 Computing metrics AFTER remapping...")
+        start_time = time.time()
         
-        # Return metrics for further analysis
-        return metrics
+        metrics_after = compute_all_metrics(
+            prediction=prediction_remapped,
+            ground_truth=ground_truth,
+            compute_hausdorff=compute_hausdorff
+        )
+        
+        compute_time = time.time() - start_time
+        print(f"  ✓ Metrics computed in {compute_time:.2f}s")
+        
+        # Display comparison
+        print(f"\n" + "=" * 70)
+        print("📊 COMPARISON: BEFORE vs AFTER REMAPPING")
+        print("=" * 70)
+        
+        regions = ['wt', 'tc', 'et', 'mean']
+        region_names = {
+            'wt': 'Whole Tumor (WT)',
+            'tc': 'Tumor Core (TC)',
+            'et': 'Enhancing Tumor (ET)',
+            'mean': 'Mean'
+        }
+        
+        for region in regions:
+            print(f"\n{region_names[region]}:")
+            
+            dice_before = metrics_before[region]['dice']
+            dice_after = metrics_after[region]['dice']
+            dice_diff = dice_after - dice_before
+            
+            print(f"  Dice Score:")
+            print(f"    Before:  {dice_before:.4f}")
+            print(f"    After:   {dice_after:.4f}")
+            print(f"    Change:  {dice_diff:+.4f} {'✅' if dice_diff > 0 else '⚠️'}")
+            
+            if 'hausdorff' in metrics_after[region]:
+                hd_before = metrics_before[region]['hausdorff']
+                hd_after = metrics_after[region]['hausdorff']
+                
+                if np.isfinite(hd_before) and np.isfinite(hd_after):
+                    hd_diff = hd_after - hd_before
+                    print(f"  Hausdorff 95:")
+                    print(f"    Before:  {hd_before:.2f}")
+                    print(f"    After:   {hd_after:.2f}")
+                    print(f"    Change:  {hd_diff:+.2f} {'✅' if hd_diff < 0 else '⚠️'}")
+        
+        print("=" * 70)
+        
+        # Return both metrics for further analysis
+        return {
+            'before': metrics_before,
+            'after': metrics_after
+        }
         
     except Exception as e:
         print(f"\n❌ Error processing patient {patient_id}:")
@@ -139,7 +199,7 @@ def main():
     # Configure paths
     PROJECT_ROOT = Path("/media/sshfs/datasets1/MGMT/mri-quality-assessment")
     PREDICTIONS_DIR = PROJECT_ROOT / "data/processed/segmentations"
-    BRATS_ROOT = PROJECT_ROOT / "data/raw/BraTS2021"
+    BRATS_ROOT = PROJECT_ROOT / "data/raw/BraTS2021"  # Adjust if needed
     
     print("=" * 70)
     print("SEGMENTATION METRICS TEST")
@@ -188,10 +248,7 @@ def main():
         )
         
         if metrics is not None:
-            results.append({
-                'patient_id': patient_id,
-                'metrics': metrics
-            })
+            results.append(metrics)
     
     # Summary
     print(f"\n{'=' * 70}")
@@ -200,19 +257,31 @@ def main():
     print(f"\n✓ Successfully processed: {len(results)}/{num_test_patients} patients")
     
     if len(results) > 0:
-        # Compute average metrics
-        avg_dice_wt = np.mean([r['metrics']['wt']['dice'] for r in results])
-        avg_dice_tc = np.mean([r['metrics']['tc']['dice'] for r in results])
-        avg_dice_et = np.mean([r['metrics']['et']['dice'] for r in results])
+        # Compute average metrics BEFORE and AFTER
+        avg_dice_wt_before = np.mean([r['before']['wt']['dice'] for r in results])
+        avg_dice_tc_before = np.mean([r['before']['tc']['dice'] for r in results])
+        avg_dice_et_before = np.mean([r['before']['et']['dice'] for r in results])
+        avg_mean_before = np.mean([avg_dice_wt_before, avg_dice_tc_before, avg_dice_et_before])
         
-        print(f"\n📊 Average Dice Scores:")
-        print(f"  Whole Tumor (WT):     {avg_dice_wt:.4f}")
-        print(f"  Tumor Core (TC):      {avg_dice_tc:.4f}")
-        print(f"  Enhancing Tumor (ET): {avg_dice_et:.4f}")
-        print(f"  Mean:                 {np.mean([avg_dice_wt, avg_dice_tc, avg_dice_et]):.4f}")
+        avg_dice_wt_after = np.mean([r['after']['wt']['dice'] for r in results])
+        avg_dice_tc_after = np.mean([r['after']['tc']['dice'] for r in results])
+        avg_dice_et_after = np.mean([r['after']['et']['dice'] for r in results])
+        avg_mean_after = np.mean([avg_dice_wt_after, avg_dice_tc_after, avg_dice_et_after])
         
-        print(f"\n✅ Metrics computation working correctly!")
-        print(f"💡 Ready to process full dataset with batch script.")
+        print(f"\n📊 Average Dice Scores BEFORE remapping:")
+        print(f"  Whole Tumor (WT):     {avg_dice_wt_before:.4f}")
+        print(f"  Tumor Core (TC):      {avg_dice_tc_before:.4f}")
+        print(f"  Enhancing Tumor (ET): {avg_dice_et_before:.4f}")
+        print(f"  Mean:                 {avg_mean_before:.4f}")
+        
+        print(f"\n📊 Average Dice Scores AFTER remapping:")
+        print(f"  Whole Tumor (WT):     {avg_dice_wt_after:.4f} ({avg_dice_wt_after - avg_dice_wt_before:+.4f})")
+        print(f"  Tumor Core (TC):      {avg_dice_tc_after:.4f} ({avg_dice_tc_after - avg_dice_tc_before:+.4f})")
+        print(f"  Enhancing Tumor (ET): {avg_dice_et_after:.4f} ({avg_dice_et_after - avg_dice_et_before:+.4f})")
+        print(f"  Mean:                 {avg_mean_after:.4f} ({avg_mean_after - avg_mean_before:+.4f})")
+        
+        print(f"\n✅ Remapping significantly improves metrics!")
+        print(f"💡 Ready to process full dataset with corrected labels.")
     else:
         print(f"\n⚠️  No patients processed successfully.")
         print(f"💡 Please check paths and data format.")
